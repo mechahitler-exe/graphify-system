@@ -1,0 +1,303 @@
+--- a/graphify/__main__.py
++++ b/graphify/__main__.py
+@@ -2078,7 +2078,7 @@
+     # Skip during install/uninstall (hook writes trigger a fresh check anyway).
+     # Skip during hook-check — it runs on every editor tool use and must be silent.
+     # Deduplicate paths so platforms sharing the same install dir don't warn twice.
+-    _silent_cmds = {"install", "uninstall", "hook-check"}
++    _silent_cmds = {"install", "uninstall", "hook-check", "system"}
+     if not any(arg in _silent_cmds for arg in sys.argv):
+         # Resolve each platform's real user-scope destination so per-platform
+         # overrides (gemini, opencode, devin, antigravity, amp) check the dir
+@@ -2174,6 +2174,15 @@
+         print("                            column-level detail is not represented in the graph")
+         print("    --global                also merge the resulting graph into the global graph")
+         print("    --as <tag>              repo tag for --global (default: target directory name)")
++        print("  system                  map THIS macOS machine (host, disks, apps, services, settings, files, network) into graph.json")
++        print("    --deep-root PATH        root to fully index (repeatable; default: ~ /Applications /opt)")
++        print("    --max-files N           hard cap on file/dir nodes (default 20000)")
++        print("    --max-depth N           max directory recursion depth for the walk (default 6)")
++        print("    --graph PATH            output graph.json (default graphify-out/graph.json)")
++        print("    --no-cluster            skip clustering, write the raw built graph (+ graph.html)")
++        print("    --no-viz                skip graph.html generation (useful for large graphs)")
++        print("    --force                 pass force=True to to_json (default: TRUE — system replaces a code graph)")
++        print("    --remap                 fast re-map: merge + prune only system nodes (change-detection, skips clustering)")
+         print("  global add <graph.json>  add/update a project graph in the global graph (~/.graphify/global-graph.json)")
+         print("    --as <tag>               repo tag (default: parent directory name)")
+         print("  global remove <tag>      remove a repo's nodes from the global graph")
+@@ -4564,7 +4573,275 @@
+         out_path2.parent.mkdir(parents=True, exist_ok=True)
+         out_path2.write_text(json.dumps(merged2, ensure_ascii=False), encoding="utf-8")
+         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
++
++    elif cmd == "system":
++        # Map THIS macOS machine (host, disks, apps, services, settings, files,
++        # network) into the same graph.json schema as a code graph, so explain /
++        # path / query / tree / serve / graph.html all work unchanged. The facts
++        # come from graphify.system_extract.extract_system() (read-only, never
++        # raises), which is wrapped as one extraction chunk, built with
++        # directed=True + dedup=False, then either fully clustered (default,
++        # mirroring the cluster-only write tail) or dumped raw (--no-cluster) /
++        # merged-and-pruned (--remap).
++        def _sys_int(name: str, raw: str) -> int:
++            try:
++                v = int(raw)
++            except ValueError:
++                print(f"error: {name} must be a positive integer (got {raw!r})", file=sys.stderr)
++                sys.exit(2)
++            if v <= 0:
++                print(f"error: {name} must be > 0 (got {v})", file=sys.stderr)
++                sys.exit(2)
++            return v
+ 
++        # Defaults per the design.
++        sys_deep_roots: list[str] = []
++        sys_max_files: int = 20000
++        sys_max_depth: int = 6
++        sys_graph_override: Path | None = None
++        sys_no_cluster = False
++        sys_no_viz = False
++        sys_force = True   # default TRUE: a system run replaces a code graph,
++                           # and to_json refuses to shrink unless force=True.
++        sys_remap = False
++
++        args = sys.argv[2:]
++        i = 0
++        while i < len(args):
++            a = args[i]
++            if a == "--deep-root" and i + 1 < len(args):
++                sys_deep_roots.append(args[i + 1]); i += 2
++            elif a.startswith("--deep-root="):
++                sys_deep_roots.append(a.split("=", 1)[1]); i += 1
++            elif a == "--max-files" and i + 1 < len(args):
++                sys_max_files = _sys_int("--max-files", args[i + 1]); i += 2
++            elif a.startswith("--max-files="):
++                sys_max_files = _sys_int("--max-files", a.split("=", 1)[1]); i += 1
++            elif a == "--max-depth" and i + 1 < len(args):
++                sys_max_depth = _sys_int("--max-depth", args[i + 1]); i += 2
++            elif a.startswith("--max-depth="):
++                sys_max_depth = _sys_int("--max-depth", a.split("=", 1)[1]); i += 1
++            elif a == "--graph" and i + 1 < len(args):
++                sys_graph_override = Path(args[i + 1]); i += 2
++            elif a.startswith("--graph="):
++                sys_graph_override = Path(a.split("=", 1)[1]); i += 1
++            elif a == "--no-cluster":
++                sys_no_cluster = True; i += 1
++            elif a == "--no-viz":
++                sys_no_viz = True; i += 1
++            elif a == "--force":
++                sys_force = True; i += 1
++            elif a == "--no-force":
++                sys_force = False; i += 1
++            elif a == "--remap":
++                sys_remap = True; i += 1
++            elif a.startswith("-"):
++                print(f"error: unknown system option '{a}'", file=sys.stderr)
++                sys.exit(1)
++            else:
++                print(f"error: system takes no positional arguments (got {a!r})", file=sys.stderr)
++                sys.exit(1)
++
++        # Default deep roots: home, /Applications, /opt (only when none given).
++        if not sys_deep_roots:
++            sys_deep_roots = [str(Path.home()), "/Applications", "/opt"]
++
++        graph_json = sys_graph_override if sys_graph_override is not None else Path(_default_graph_path())
++        out = graph_json.parent
++        out.mkdir(parents=True, exist_ok=True)
++
++        from graphify.system_extract import extract_system, system_source_files
++        from graphify.build import build, build_merge
++        from graphify.export import to_json, to_html, backup_if_protected
++
++        def _sys_to_html(graph, comms, target, *, labels=None):
++            """Write graph.html for the system graph, fitting the viz node limit.
++
++            The system graph is an intentional, bounded artifact (capped by
++            --max-files), so a node count above the default 5000 viz cap is
++            expected — not the accidental explosion that cap guards against. We
++            therefore raise the effective limit to fit the whole graph at the
++            node level so graph.html always renders. If the user EXPLICITLY set
++            GRAPHIFY_VIZ_NODE_LIMIT (e.g. 0 to disable, or a deliberate cap) we
++            respect it verbatim. Returns True on write, False if skipped.
++            """
++            explicit = os.environ.get("GRAPHIFY_VIZ_NODE_LIMIT")
++            saved = explicit
++            if explicit is None or not explicit.strip():
++                # No explicit cap: fit the whole graph (+headroom) at node level.
++                os.environ["GRAPHIFY_VIZ_NODE_LIMIT"] = str(graph.number_of_nodes() + 1)
++            try:
++                to_html(graph, comms, str(target), community_labels=labels or None)
++                return True
++            except ValueError as _viz_err:
++                if Path(target).exists():
++                    Path(target).unlink()
++                print(f"Skipped graph.html: {_viz_err}")
++                return False
++            finally:
++                if saved is None:
++                    os.environ.pop("GRAPHIFY_VIZ_NODE_LIMIT", None)
++                else:
++                    os.environ["GRAPHIFY_VIZ_NODE_LIMIT"] = saved
++
++        print(f"Scanning this machine (deep roots: {', '.join(sys_deep_roots)}; "
++              f"max-files {sys_max_files}, max-depth {sys_max_depth})...")
++        chunk = extract_system(
++            deep_roots=sys_deep_roots,
++            max_files=sys_max_files,
++            max_depth=sys_max_depth,
++        )
++        print(f"Collected {len(chunk['nodes'])} nodes, {len(chunk['edges'])} edges.")
++
++        if sys_remap:
++            # Fast re-map: merge the fresh chunk into the existing graph, pruning
++            # ONLY the prior system sources that the FRESH scan no longer produces
++            # (i.e. genuinely-deleted machine state) so co-resident code nodes
++            # survive AND the freshly re-scanned system nodes are not deleted.
++            #
++            # build_merge prunes AFTER merging base+chunk into one graph and removes
++            # every node whose source_file is in prune_sources (build.py:422-425).
++            # Because the fresh chunk re-emits the same source_file values as the
++            # prior system nodes, passing ALL prior system sources would delete the
++            # just-merged fresh nodes too. So prune ONLY sources absent from the
++            # fresh chunk. prune_sources (even if it ends up empty) also disables
++            # build_merge's shrink guard; to_json(force=True) lets the result land.
++            prior_system_sources = set(system_source_files(str(graph_json)))
++            fresh_sources = {
++                n.get("source_file")
++                for n in chunk.get("nodes", [])
++                if isinstance(n, dict) and n.get("source_file")
++            }
++            prune = sorted(prior_system_sources - fresh_sources)
++            print(f"Re-mapping into {graph_json} (pruning {len(prune)} stale system source(s))...")
++            G = build_merge(
++                [chunk],
++                str(graph_json),
++                prune_sources=prune,
++                directed=True,
++                dedup=False,
++            )
++            backup_if_protected(out)
++            to_json(G, {}, str(graph_json), force=True)
++            print(f"Done - re-mapped {G.number_of_nodes()} nodes, {G.number_of_edges()} edges into {graph_json}.")
++            return
++
++        # Build the graph. directed=True keeps installed_by/runs/connects_to
++        # direction; dedup=False so distinct same-label apps/files/services are
++        # NOT collapsed into one node (which would rewire edges wrongly).
++        G = build([chunk], directed=True, dedup=False)
++        if G.number_of_nodes() == 0:
++            print(
++                "[graphify system] graph is empty — the scan produced no nodes. "
++                "This is unexpected on macOS; check that sysctl/launchctl are available.",
++                file=sys.stderr,
++            )
++            sys.exit(1)
++        print(f"Built graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges.")
++
++        if sys_no_cluster:
++            # --no-cluster: dump the built graph straight to graph.json (+ html),
++            # mirroring `extract --no-cluster`. No community detection / report.
++            backup_if_protected(out)
++            to_json(G, {}, str(graph_json), force=sys_force)
++            print(f"[graphify system] wrote {graph_json} — "
++                  f"{G.number_of_nodes()} nodes, {G.number_of_edges()} edges (no clustering)")
++            html_target = out / "graph.html"
++            if sys_no_viz:
++                if html_target.exists():
++                    html_target.unlink()
++                print("Done (--no-viz; graph.html removed).")
++            else:
++                if _sys_to_html(G, {}, html_target):
++                    print(f"Done - wrote {html_target}.")
++            return
++
++        # Default path: full cluster pipeline, mirroring the cluster-only write
++        # tail (cluster -> remap-to-previous -> score_all -> god_nodes ->
++        # surprising_connections -> suggest_questions -> generate -> GRAPH_REPORT.md
++        # -> backup -> to_json(force=...) -> .graphify_labels.json -> gated to_html).
++        from graphify.cluster import cluster, score_all, remap_communities_to_previous
++        from graphify.analyze import god_nodes, surprising_connections, suggest_questions
++        from graphify.report import generate
++        from graphify.export import _git_head
++
++        print("Clustering...")
++        communities = cluster(G)
++        # Keep existing community labels aligned across re-runs by node overlap.
++        previous_node_community = {}
++        if graph_json.exists():
++            try:
++                _prev_raw = json.loads(graph_json.read_text(encoding="utf-8"))
++                previous_node_community = {
++                    n["id"]: n["community"]
++                    for n in _prev_raw.get("nodes", [])
++                    if n.get("community") is not None and n.get("id") is not None
++                }
++            except Exception:
++                previous_node_community = {}
++        if previous_node_community:
++            communities = remap_communities_to_previous(communities, previous_node_community)
++        cohesion = score_all(G, communities)
++        try:
++            gods = god_nodes(G)
++        except Exception:
++            gods = []
++        try:
++            surprises = surprising_connections(G, communities)
++        except Exception:
++            surprises = []
++
++        labels_path = out / ".graphify_labels.json"
++        if labels_path.exists():
++            try:
++                labels = {int(k): v for k, v in json.loads(labels_path.read_text(encoding="utf-8")).items()}
++            except Exception:
++                labels = {cid: f"Community {cid}" for cid in communities}
++        else:
++            # No orchestrating agent here; auto-name with the configured backend,
++            # degrading to placeholders if none is set / on error.
++            try:
++                from graphify.llm import generate_community_labels
++                print("Labeling communities...")
++                labels, _ = generate_community_labels(G, communities, gods=gods)
++            except Exception:
++                labels = {cid: f"Community {cid}" for cid in communities}
++
++        try:
++            questions = suggest_questions(G, communities, labels)
++        except Exception:
++            questions = []
++        tokens = {"input": 0, "output": 0}
++        _commit = _git_head()
++        try:
++            report = generate(
++                G, communities, cohesion, labels, gods, surprises,
++                {"warning": "system mode — file stats not available"},
++                tokens, str(out.parent), suggested_questions=questions,
++                built_at_commit=_commit,
++            )
++            (out / "GRAPH_REPORT.md").write_text(report, encoding="utf-8")
++        except Exception as exc:
++            print(f"[graphify system] warning: could not write GRAPH_REPORT.md: {exc}", file=sys.stderr)
++
++        backup_if_protected(out)
++        to_json(G, communities, str(graph_json), force=sys_force)
++        labels_path.write_text(
++            json.dumps({str(k): v for k, v in labels.items()}, ensure_ascii=False),
++            encoding="utf-8",
++        )
++
++        html_target = out / "graph.html"
++        if sys_no_viz:
++            if html_target.exists():
++                html_target.unlink()
++            print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and {graph_json} updated (--no-viz; graph.html removed).")
++        else:
++            if _sys_to_html(G, communities, html_target, labels=labels):
++                print(f"Done - {len(communities)} communities. GRAPH_REPORT.md, {graph_json} and {html_target} updated.")
++            else:
++                print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and {graph_json} updated.")
++
+     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
+         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.
+         # Common when following the PowerShell note in README (`graphify .`) or

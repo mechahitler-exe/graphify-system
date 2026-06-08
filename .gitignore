@@ -1,0 +1,22 @@
+# Generated machine maps — NEVER commit these (they contain YOUR machine's data:
+# installed apps, services, file paths, IPs, hostnames, network peers).
+graph.json
+graph.html
+GRAPH_REPORT.md
+.graphify_labels.json
+**/.graphify/
+sysgraph*/
+*-out/
+
+# Vendored-at-runtime viewer library (fetched on first `sysmap serve`)
+vis-network.min.js
+
+# Python / OS cruft
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+Thumbs.db
+*.bak
+*.backup
+*.backup-presys

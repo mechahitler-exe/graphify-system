@@ -1,0 +1,63 @@
+#!/bin/sh
+# sysmap — query the pre-built map of THIS machine (cheap lookups; prefer over live scans).
+# Backed by Graphify's `system` subcommand. Skill: ~/.claude/skills/system-map/SKILL.md
+GDIR="$HOME/.graphify/system"
+GRAPH="$GDIR/graph.json"
+PY=/usr/bin/python3
+ROOTS="--deep-root $HOME/Desktop --deep-root $HOME/Documents --deep-root $HOME/Downloads --deep-root $HOME/projects --deep-root $HOME/Developer --deep-root $HOME/.config --deep-root /Applications --deep-root /opt"
+
+cmd="${1-}"
+[ "$#" -gt 0 ] && shift
+
+case "$cmd" in
+  explain) graphify explain "$@" --graph "$GRAPH" ;;
+  path)    graphify path "$@" --graph "$GRAPH" ;;
+  query)   graphify query "$@" --graph "$GRAPH" ;;
+  find|where|search)
+    if [ -z "$*" ]; then echo "usage: sysmap find <text>"; exit 1; fi
+    "$PY" - "$GRAPH" "$*" <<'PYEOF'
+import json, sys
+graph, q = sys.argv[1], sys.argv[2].lower()
+d = json.load(open(graph)); out = []
+for n in d["nodes"]:
+    hay = (str(n.get("label", "")) + " " + str(n.get("source_file") or "")).lower()
+    if q in hay:
+        m = n.get("metadata") or {}
+        out.append((m.get("system_kind", "?"), str(n.get("label", "")), str(n.get("source_file") or "")))
+out.sort()
+for k, l, s in out[:50]:
+    print("[%s] %s  ::  %s" % (k, l, s))
+print("\n%d match(es)%s" % (len(out), " (showing 50)" if len(out) > 50 else ""))
+PYEOF
+    ;;
+  stats)
+    "$PY" - "$GRAPH" <<'PYEOF'
+import json, sys, os, datetime
+graph = sys.argv[1]
+d = json.load(open(graph)); ks = {}
+for n in d["nodes"]:
+    k = (n.get("metadata") or {}).get("system_kind", "?"); ks[k] = ks.get(k, 0) + 1
+print("map:  ", graph)
+print("nodes:", len(d["nodes"]), " edges:", len(d.get("links", d.get("edges", []))))
+print("kinds:", ", ".join("%s=%d" % (k, v) for k, v in sorted(ks.items(), key=lambda x: -x[1])))
+print("built:", datetime.datetime.fromtimestamp(os.path.getmtime(graph)).strftime("%Y-%m-%d %H:%M"))
+PYEOF
+    ;;
+  refresh) GRAPHIFY_OUT="$GDIR" graphify system $ROOTS --max-files 12000 --max-depth 6 --no-cluster "$@" ;;
+  remap)   GRAPHIFY_OUT="$GDIR" graphify system $ROOTS --max-files 12000 --max-depth 6 --remap "$@" ;;
+  viz)     open "$GDIR/graph.html" ;;
+  ""|help|-h|--help)
+    cat <<'USAGE'
+sysmap — query the pre-built map of THIS machine (cheap; prefer over live scans)
+  sysmap find <text>      search nodes (apps/services/settings/specs/files/network) — start here
+  sysmap explain <name>   a node + its connections (installed_by, contains, runs, configured_by…)
+  sysmap path <a> <b>     shortest path between two nodes
+  sysmap query <text>     looser natural-language search
+  sysmap stats            node counts by kind + last build time
+  sysmap refresh          full re-scan (~20s)
+  sysmap remap            incremental update (change-detection)
+  sysmap viz              open the visual graph
+USAGE
+    ;;
+  *) echo "sysmap: unknown command '$cmd' (try: sysmap help)"; exit 1 ;;
+esac
